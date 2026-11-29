@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 import inspect
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .call_registry import CallRuntimeApi, committed_operation
 from .call_state import CallStateSnapshot
+from .pbx_trace import trace_call
 from .endpoint_session import (
     CallArtifacts,
     CallEventContext,
@@ -32,6 +33,10 @@ from .endpoint_session import (
 )
 from .session_cleanup import async_wait_for_cleanup
 from .phone_endpoint import EndpointKind
+
+
+if TYPE_CHECKING:
+    from .call_forwarder import TransferResult
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -176,7 +181,7 @@ class SipEndpointRuntime(CallRuntimeApi):
         self._shutdown_task: asyncio.Task[None] | None = None
         self.trunk_stop_task: asyncio.Task[Any] | None = None
         self.softphone_start_locks: dict[str, asyncio.Lock] = {}
-        self.forward_call: Any | None = None
+        self.forward_call: Callable[..., Awaitable[asyncio.Task[TransferResult]]] | None = None
         self.refer_call: Any | None = None
         self.start_ring_group_from_ha: Any | None = None
         self.ring_conference_members_from_ha: Any | None = None
@@ -243,8 +248,13 @@ class SipEndpointRuntime(CallRuntimeApi):
         if session.phase is SessionPhase.TERMINATING:
             return
         snapshot = self._state_snapshot(session)
-        if snapshot == session.committed_state:
+        previous = session.committed_state
+        if snapshot == previous:
             return
+        if (snapshot.state in {"calling", "ringing", "remote_ringing", "in_call"}
+                and (previous is None or snapshot.state != previous.state)):
+            trace_call(_LOGGER, session.call_id, "%s to %s: %s", snapshot.caller,
+                       snapshot.callee, snapshot.state.replace("_", " "))
         context = session.event_context
         if context.state != session.state:
             self._advance_event_context(context, session.state)
@@ -421,26 +431,6 @@ class SipEndpointRuntime(CallRuntimeApi):
         if not task.done():
             task.cancel()
         return task
-
-    def replace_task(
-        self,
-        call_id: str,
-        task: asyncio.Task[Any],
-        *,
-        name: str,
-    ) -> bool:
-        """Replace one named call task without creating parallel ownership."""
-
-        session = self.get_session(call_id)
-        if session is None or not session.live:
-            return False
-        current = session.named_tasks.get(name)
-        if current is not None and current is not task:
-            session.release_task(current)
-            if not current.done():
-                current.cancel()
-        session.own_task(task, name=name)
-        return True
 
     def named_task_count(self, name: str) -> int:
         """Count unfinished tasks with one session-owned role."""

@@ -2,10 +2,15 @@
 
 from .endpoint_lifecycle import call_registry
 from .media_offer_answer import validate_direct_video_reoffer
-from .media_session_updates import commit_audio_session_update, commit_video_session_update
+from .media_session_updates import (
+    commit_audio_session_update,
+    commit_video_session_update,
+    committed_video_format_state,
+)
 from .runtime_data import require_runtime_data
 from .sip_client import PreparedDialogMediaUpdate
-from .websocket_api import _ha_softphone_store, _fire_call_event
+from .browser_phone_data import _ha_softphone_store
+from .call_events import fire_call_event as _fire_call_event
 
 
 def attach_browser_dialog_updates(hass, client, endpoint_id, source_device_id, *, source_call_id=""):
@@ -43,9 +48,12 @@ def attach_browser_dialog_updates(hass, client, endpoint_id, source_device_id, *
             if descriptor is not None:
                 from .local_call_media import ApplicationCallSource
                 if isinstance(descriptor.get("invite"), ApplicationCallSource):
+                    previous_source = descriptor["invite"]
                     descriptor["invite"] = ApplicationCallSource.from_peer_dialog(updated,
                         call_id=call_id, caller=session.caller, target=session.callee,
-                        trunk_id=str(session.metadata.get("inbound_trunk_id") or ""))
+                        trunk_id=str(session.metadata.get("inbound_trunk_id") or ""),
+                        max_forwards=previous_source.max_forwards,
+                        outbound_trunk_id=previous_source.outbound_trunk_id)
             if audio_session is not None:
                 commit_audio_session_update(
                     audio_session,
@@ -83,19 +91,7 @@ def attach_browser_dialog_updates(hass, client, endpoint_id, source_device_id, *
                             else "inactive"
                         ),
                         "video_failure_reason": "",
-                        "video_format": (
-                            updated_video.wire_token() if updated_video else ""
-                        ),
-                        "video_send_format": (
-                            updated.send_video_format.wire_token()
-                            if updated.send_video_format is not None
-                            else ""
-                        ),
-                        "video_receive_format": (
-                            updated.recv_video_format.wire_token()
-                            if updated.recv_video_format is not None
-                            else ""
-                        ),
+                        **committed_video_format_state(updated),
                         "video_direction": updated.local_video_direction,
                         "video_connection_held": updated.remote_video_connection_held,
                         "last_sip_event": method,
